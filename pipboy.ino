@@ -4,49 +4,90 @@
 #include <RTClib.h>
 #include <WiFi.h>
 #include "time.h"
+#include "wifi_config.h"
 
 // ============================
-// Hardware Pins
+// Hardware Pins & Configuration
 // ============================
-#define VRX_PIN 1
-#define VRY_PIN 2
-#define SW_PIN  3
-#define DEADZONE 100
+constexpr uint8_t VRX_PIN = 1;
+constexpr uint8_t VRY_PIN = 2;
+constexpr uint8_t SW_PIN  = 3;
+
+constexpr int ANALOG_MIN = 0;
+constexpr int ANALOG_MAX = 4095;
+constexpr int ANALOG_RANGE_MIN = -512;
+constexpr int ANALOG_RANGE_MAX = 511;
+
+constexpr unsigned long JOYSTICK_NAVIGATION_COOLDOWN_MS = 200;
+constexpr unsigned long ANIMATION_INTERVAL_MS = 500;
+
+// Allow per-axis deadzone calibration.
+struct JoystickConfig {
+  int16_t deadzoneX;
+  int16_t deadzoneY;
+};
+
+JoystickConfig joystickConfig{100, 100};
 
 // ============================
 // TFT Setup
 // ============================
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite sprite = TFT_eSprite(&tft);
+bool spriteReady = false;
 
-enum ScreenState { CLOCK, STATUS_SCREEN, INVENTORY };
-ScreenState currentScreen = CLOCK;
+enum class ScreenState : uint8_t { Clock, Status, Inventory, Count };
+ScreenState currentScreen = ScreenState::Clock;
 
 // ============================
 // RTC Setup
 // ============================
 RTC_DS1307 rtc;
+bool rtcInitialized = false;
 bool rtcAvailable = false;
+bool timeSyncWarning = false;
 
 // WiFi + NTP (adjust for your WiFi SSID/PASS)
-const char* ssid     = "YOUR_WIFI";
-const char* password = "YOUR_PASS";
-const char* ntpServer = "pool.ntp.org";
-const long  gmtOffset_sec = 0;      // adjust to your timezone
-const int   daylightOffset_sec = 3600;
+constexpr const char* ssid     = WIFI_SSID;
+constexpr const char* password = WIFI_PASSWORD;
+constexpr const char* ntpServer = "pool.ntp.org";
+constexpr long  gmtOffset_sec = 0;      // adjust to your timezone
+constexpr int   daylightOffset_sec = 3600;
+constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+constexpr unsigned long WIFI_RETRY_DELAY_MS = 500;
+constexpr uint32_t NTP_SYNC_TIMEOUT_MS = 5000;
 
 // ============================
 // Inventory Data
 // ============================
-const char* inventoryItems[] = { "STIMPACK", "RAD-X", "NUKA-COLA", "BOTTLECAPS" };
-int inventoryCount = sizeof(inventoryItems) / sizeof(inventoryItems[0]);
+struct InventoryItem {
+  const char* name;
+  int hpDelta;
+  int radDelta;
+};
+
+constexpr InventoryItem inventoryItems[] = {
+  { "STIMPACK", 20, 0 },
+  { "RAD-X", 0, -10 },
+  { "NUKA-COLA", 5, 0 },
+  { "BOTTLECAPS", 0, 0 }
+};
+
+constexpr int INVENTORY_COUNT = sizeof(inventoryItems) / sizeof(inventoryItems[0]);
 int selectedItem = 0;
 
 // ============================
 // Player Status
 // ============================
-int playerHP = 80;
-int playerRAD = 20;
+struct PlayerStats {
+  int hp;
+  int rad;
+};
+
+constexpr int MIN_STAT = 0;
+constexpr int MAX_STAT = 100;
+
+PlayerStats playerStats{80, 20};
 
 // ============================
 // Vault Boy 32x32 Animation Frames
@@ -161,8 +202,21 @@ const unsigned char vaultBoy3[] PROGMEM = {
 };
 
 const unsigned char* vaultBoyFrames[] = { vaultBoy1, vaultBoy2, vaultBoy3 };
-int vaultBoyFrameCount = 3;
+constexpr int vaultBoyFrameCount = 3;
 int currentFrame = 0;
+
+// ============================
+// Forward Declarations
+// ============================
+void updateAnimation(unsigned long now);
+void handleJoystickInput(unsigned long now);
+void updateDisplay();
+void drawClockScreen(bool forceFullRedraw);
+void drawStatusScreen(bool forceFullRedraw);
+void drawInventoryScreen(bool forceFullRedraw);
+void drawDiagnosticScreen();
+void drawInventoryRow(int index, bool isSelected);
+void useSelectedItem();
 
 // ============================
 // Setup
@@ -175,15 +229,25 @@ void setup() {
   tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
 
+  if (sprite.createSprite(32, 32) != nullptr) {
+    spriteReady = true;
+  } else {
+    Serial.println("Failed to allocate sprite for Vault Boy animation.");
+  }
+
   pinMode(SW_PIN, INPUT_PULLUP);
 
   // RTC init
   if (rtc.begin()) {
+    rtcInitialized = true;
     rtcAvailable = rtc.isrunning();
     if (!rtcAvailable) {
       rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
       rtcAvailable = true;
     }
+  } else {
+    Serial.println("RTC initialization failed; falling back to unsynced time.");
+    timeSyncWarning = true;
   }
 
   // WiFi + NTP sync
@@ -194,72 +258,79 @@ void setup() {
 // Main Loop
 // ============================
 void loop() {
-  handleJoystickInput();
+  const unsigned long now = millis();
+  updateAnimation(now);
+  handleJoystickInput(now);
   updateDisplay();
+}
 
-  // Animate Vault Boy every 500ms
+void updateAnimation(unsigned long now) {
   static unsigned long lastAnim = 0;
-  if (millis() - lastAnim > 500) {
+  if (now - lastAnim >= ANIMATION_INTERVAL_MS) {
     currentFrame = (currentFrame + 1) % vaultBoyFrameCount;
-    lastAnim = millis();
+    lastAnim = now;
   }
-
-  delay(50);
 }
 
 // ============================
 // Input Handling
 // ============================
-void handleJoystickInput() {
-  int xValue = analogRead(VRX_PIN);
-  int yValue = analogRead(VRY_PIN);
-  bool buttonPressed = (digitalRead(SW_PIN) == LOW);
+void handleJoystickInput(unsigned long now) {
+  const int xValue = analogRead(VRX_PIN);
+  const int yValue = analogRead(VRY_PIN);
+  const bool buttonPressed = (digitalRead(SW_PIN) == LOW);
 
-  int xMap = map(xValue, 0, 4095, -512, 511);
-  int yMap = map(yValue, 0, 4095, -512, 511);
+  const int xMap = map(xValue, ANALOG_MIN, ANALOG_MAX, ANALOG_RANGE_MIN, ANALOG_RANGE_MAX);
+  const int yMap = map(yValue, ANALOG_MIN, ANALOG_MAX, ANALOG_RANGE_MIN, ANALOG_RANGE_MAX);
 
   static unsigned long lastMove = 0;
-  unsigned long now = millis();
+  static bool lastButtonState = false;
 
-  if (now - lastMove > 200) {
-    if (xMap < -DEADZONE) {        // Left
-      if (currentScreen > 0) {
-        currentScreen = static_cast<ScreenState>(currentScreen - 1);
-        tft.fillScreen(TFT_BLACK);
+  if (now - lastMove > JOYSTICK_NAVIGATION_COOLDOWN_MS) {
+    if (xMap < -joystickConfig.deadzoneX) {
+      switch (currentScreen) {
+        case ScreenState::Status:
+          currentScreen = ScreenState::Clock;
+          lastMove = now;
+          break;
+        case ScreenState::Inventory:
+          currentScreen = ScreenState::Status;
+          lastMove = now;
+          break;
+        default:
+          break;
       }
-      lastMove = now;
-    }
-    else if (xMap > DEADZONE) {    // Right
-      if (currentScreen < INVENTORY) {
-        currentScreen = static_cast<ScreenState>(currentScreen + 1);
-        tft.fillScreen(TFT_BLACK);
+    } else if (xMap > joystickConfig.deadzoneX) {
+      switch (currentScreen) {
+        case ScreenState::Clock:
+          currentScreen = ScreenState::Status;
+          lastMove = now;
+          break;
+        case ScreenState::Status:
+          currentScreen = ScreenState::Inventory;
+          lastMove = now;
+          break;
+        default:
+          break;
       }
-      lastMove = now;
     }
 
-    // Inventory navigation
-    if (currentScreen == INVENTORY) {
-      if (yMap < -DEADZONE) {      // Up
-        selectedItem = (selectedItem - 1 + inventoryCount) % inventoryCount;
+    if (currentScreen == ScreenState::Inventory) {
+      if (yMap < -joystickConfig.deadzoneY) {
+        selectedItem = (selectedItem - 1 + INVENTORY_COUNT) % INVENTORY_COUNT;
         lastMove = now;
-      }
-      else if (yMap > DEADZONE) {  // Down
-        selectedItem = (selectedItem + 1) % inventoryCount;
+      } else if (yMap > joystickConfig.deadzoneY) {
+        selectedItem = (selectedItem + 1) % INVENTORY_COUNT;
         lastMove = now;
       }
     }
   }
 
-  // Button action
-  if (buttonPressed) {
-    if (currentScreen == INVENTORY) {
-      Serial.print("Used item: ");
-      Serial.println(inventoryItems[selectedItem]);
+  const bool justPressed = buttonPressed && !lastButtonState;
+  lastButtonState = buttonPressed;
 
-      if (selectedItem == 0) playerHP = min(playerHP + 20, 100);
-      if (selectedItem == 1) playerRAD = max(playerRAD - 10, 0);
-      if (selectedItem == 2) playerHP = min(playerHP + 5, 100);
-    }
+  if (justPressed && currentScreen == ScreenState::Inventory) {
+    useSelectedItem();
   }
 }
 
@@ -267,102 +338,231 @@ void handleJoystickInput() {
 // Display Updates
 // ============================
 void updateDisplay() {
+  static ScreenState lastScreen = ScreenState::Count;
+  const bool screenChanged = currentScreen != lastScreen;
+  if (screenChanged) {
+    tft.fillScreen(TFT_BLACK);
+    lastScreen = currentScreen;
+  }
+
   switch (currentScreen) {
-    case CLOCK:        drawClockScreen(); break;
-    case STATUS_SCREEN:drawStatusScreen(); break;
-    case INVENTORY:    drawInventoryScreen(); break;
+    case ScreenState::Clock:
+      drawClockScreen(screenChanged);
+      break;
+    case ScreenState::Status:
+      drawStatusScreen(screenChanged);
+      break;
+    case ScreenState::Inventory:
+      drawInventoryScreen(screenChanged);
+      break;
+    default:
+      drawDiagnosticScreen();
+      break;
   }
 }
 
-void drawClockScreen() {
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(5, 5);
-  tft.print("TIME");
+void drawClockScreen(bool forceFullRedraw) {
+  static int lastSecond = -1;
+  static bool warningDisplayed = false;
 
-  char buf[20];
+  if (forceFullRedraw) {
+    lastSecond = -1;
+    warningDisplayed = false;
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(5, 5);
+    tft.print("TIME");
+  }
+
+  int hour = 0;
+  int minute = 0;
+  int second = 0;
+
   if (rtcAvailable) {
-    DateTime now = rtc.now();
-    sprintf(buf, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
+    const DateTime now = rtc.now();
+    hour = now.hour();
+    minute = now.minute();
+    second = now.second();
   } else {
-    int hour = (millis() / 3600000) % 24;
-    int minute = (millis() / 60000) % 60;
-    int second = (millis() / 1000) % 60;
+    const unsigned long elapsed = millis();
+    hour = (elapsed / 3600000UL) % 24;
+    minute = (elapsed / 60000UL) % 60;
+    second = (elapsed / 1000UL) % 60;
+  }
+
+  if (forceFullRedraw || second != lastSecond) {
+    char buf[20];
     sprintf(buf, "%02d:%02d:%02d", hour, minute, second);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setTextSize(4);
+    tft.setCursor(40, 100);
+    tft.print(buf);
+    lastSecond = second;
   }
 
-  tft.setCursor(40, 100);
-  tft.setTextSize(4);
-  tft.print(buf);
-}
-
-void drawStatusScreen() {
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(5, 5);
-  tft.print("STATUS");
-
-  // Animated Vault Boy
-  sprite.createSprite(32, 32);
-  sprite.fillSprite(TFT_BLACK);
-  sprite.drawBitmap(0, 0, vaultBoyFrames[currentFrame], 32, 32, TFT_GREEN);
-  sprite.pushSprite(80, 40);
-  sprite.deleteSprite();
-
-  // HP bar
-  tft.setCursor(10, 120);
-  tft.print("HP:");
-  tft.drawRect(60, 120, 100, 10, TFT_GREEN);
-  tft.fillRect(60, 120, map(playerHP, 0, 100, 0, 100), 10, TFT_GREEN);
-
-  // RAD bar
-  tft.setCursor(10, 150);
-  tft.print("RAD:");
-  tft.drawRect(60, 150, 100, 10, TFT_GREEN);
-  tft.fillRect(60, 150, map(playerRAD, 0, 100, 0, 100), 10, TFT_GREEN);
-}
-
-void drawInventoryScreen() {
-  tft.setTextSize(2);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setCursor(5, 5);
-  tft.print("INVENTORY");
-
-  for (int i = 0; i < inventoryCount; i++) {
-    tft.setCursor(10, 50 + i * 30);
-    if (i == selectedItem) tft.print("> ");
-    else tft.print("  ");
-    tft.print(inventoryItems[i]);
+  const bool showWarning = timeSyncWarning || !rtcAvailable;
+  if (forceFullRedraw || warningDisplayed != showWarning) {
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(5, 220);
+    if (showWarning) {
+      tft.print("TIME NOT SYNCED");
+    } else {
+      tft.print("                ");
+    }
+    warningDisplayed = showWarning;
   }
+}
+
+void drawStatusScreen(bool forceFullRedraw) {
+  static int lastHP = -1;
+  static int lastRAD = -1;
+  static int lastFrame = -1;
+
+  if (forceFullRedraw) {
+    lastHP = -1;
+    lastRAD = -1;
+    lastFrame = -1;
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(5, 5);
+    tft.print("STATUS");
+
+    tft.setCursor(10, 120);
+    tft.print("HP:");
+    tft.drawRect(60, 120, 100, 10, TFT_GREEN);
+
+    tft.setCursor(10, 150);
+    tft.print("RAD:");
+    tft.drawRect(60, 150, 100, 10, TFT_GREEN);
+  }
+
+  if (spriteReady && (forceFullRedraw || currentFrame != lastFrame)) {
+    sprite.fillSprite(TFT_BLACK);
+    sprite.drawBitmap(0, 0, vaultBoyFrames[currentFrame], 32, 32, TFT_GREEN);
+    sprite.pushSprite(80, 40);
+    lastFrame = currentFrame;
+  } else if (!spriteReady && forceFullRedraw) {
+    tft.setTextSize(1);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(60, 40);
+    tft.print("Sprite unavailable");
+  }
+
+  if (forceFullRedraw || playerStats.hp != lastHP) {
+    tft.fillRect(61, 121, 98, 8, TFT_BLACK);
+    const int hpWidth = map(playerStats.hp, MIN_STAT, MAX_STAT, 0, 98);
+    tft.fillRect(61, 121, hpWidth, 8, TFT_GREEN);
+    lastHP = playerStats.hp;
+  }
+
+  if (forceFullRedraw || playerStats.rad != lastRAD) {
+    tft.fillRect(61, 151, 98, 8, TFT_BLACK);
+    const int radWidth = map(playerStats.rad, MIN_STAT, MAX_STAT, 0, 98);
+    tft.fillRect(61, 151, radWidth, 8, TFT_GREEN);
+    lastRAD = playerStats.rad;
+  }
+}
+
+void drawInventoryScreen(bool forceFullRedraw) {
+  static int lastSelected = -1;
+
+  if (forceFullRedraw) {
+    lastSelected = -1;
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setCursor(5, 5);
+    tft.print("INVENTORY");
+
+    for (int i = 0; i < INVENTORY_COUNT; ++i) {
+      drawInventoryRow(i, i == selectedItem);
+    }
+  } else if (selectedItem != lastSelected) {
+    if (lastSelected >= 0 && lastSelected < INVENTORY_COUNT) {
+      drawInventoryRow(lastSelected, false);
+    }
+    drawInventoryRow(selectedItem, true);
+  }
+
+  lastSelected = selectedItem;
+}
+
+void drawInventoryRow(int index, bool isSelected) {
+  const int y = 50 + index * 30;
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setCursor(10, y);
+  tft.print(isSelected ? "> " : "  ");
+  tft.print(inventoryItems[index].name);
+}
+
+void drawDiagnosticScreen() {
+  tft.setTextSize(2);
+  tft.setTextColor(TFT_RED, TFT_BLACK);
+  tft.setCursor(5, 5);
+  tft.print("UNKNOWN SCREEN");
+}
+
+void useSelectedItem() {
+  const InventoryItem& item = inventoryItems[selectedItem];
+  Serial.print("Used item: ");
+  Serial.println(item.name);
+
+  playerStats.hp = constrain(playerStats.hp + item.hpDelta, MIN_STAT, MAX_STAT);
+  playerStats.rad = constrain(playerStats.rad + item.radDelta, MIN_STAT, MAX_STAT);
 }
 
 // ============================
 // WiFi + NTP
 // ============================
 void connectWiFiAndSyncTime() {
+  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  const unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < WIFI_CONNECT_TIMEOUT_MS) {
+    delay(WIFI_RETRY_DELAY_MS);
     Serial.print(".");
   }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(" failed.");
+    timeSyncWarning = !rtcAvailable;
+    return;
+  }
+
   Serial.println(" connected.");
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
 
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo)) {
-    rtc.adjust(DateTime(
-      timeinfo.tm_year + 1900,
-      timeinfo.tm_mon + 1,
-      timeinfo.tm_mday,
-      timeinfo.tm_hour,
-      timeinfo.tm_min,
-      timeinfo.tm_sec
-    ));
-    Serial.println("RTC updated via NTP");
-    rtcAvailable = true;
+  if (getLocalTime(&timeinfo, NTP_SYNC_TIMEOUT_MS)) {
+    if (rtcInitialized) {
+      rtc.adjust(DateTime(
+        timeinfo.tm_year + 1900,
+        timeinfo.tm_mon + 1,
+        timeinfo.tm_mday,
+        timeinfo.tm_hour,
+        timeinfo.tm_min,
+        timeinfo.tm_sec
+      ));
+      rtcAvailable = true;
+      timeSyncWarning = false;
+      Serial.println("RTC updated via NTP");
+    } else {
+      Serial.println("RTC not initialized; unable to persist NTP time.");
+      timeSyncWarning = true;
+    }
   } else {
     Serial.println("NTP sync failed");
+    timeSyncWarning = !rtcAvailable;
   }
+}
+
+// ============================
+// Joystick Calibration Helper
+// ============================
+void setJoystickDeadzone(int16_t x, int16_t y) {
+  joystickConfig.deadzoneX = (x < 0) ? 0 : x;
+  joystickConfig.deadzoneY = (y < 0) ? 0 : y;
 }
